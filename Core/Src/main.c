@@ -888,8 +888,11 @@ int main(void)
                              : V2G_State[_aa].ac_voltage_v;
                   AC_Voltage_Line = (uint16_t)(_v * 1.732f + 0.5f);
                   /* Prefer measured frequency (REG_AC_FREQ on CAN1); fall back to
-                   * the commanded frequency if the module does not respond. */
-                  AC_Freq_x10 = (V2G_State[_aa].ac_freq_hz > 1.0f)
+                   * the commanded frequency if the module does not respond, or if it
+                   * reports an out-of-range value (unsettled telemetry right after
+                   * coming online can report transient garbage — same phenomenon as
+                   * the alarm-bit settle window above, just for this register). */
+                  AC_Freq_x10 = (V2G_State[_aa].ac_freq_hz >= 50.0f && V2G_State[_aa].ac_freq_hz <= 60.0f)
                                 ? (uint16_t)(V2G_State[_aa].ac_freq_hz * 10.0f + 0.5f)
                                 : (uint16_t)(Set_AC_Freq * 10u);
               }

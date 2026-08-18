@@ -8,7 +8,7 @@
 /* ── Module addressing ───────────────────────────────────────────────────── */
 
 #define V2G_MAX_ADDR        64   /* covers all NIUERA module addresses 0x00–0x3C */
-#define V2G_MAX_MODULES      1   /* number of modules wired to this board */
+#define V2G_MAX_MODULES      2   /* number of modules wired to this board */
 
 /* ── NIUERA V2G protocol — CAN ID constants ──────────────────────────────── */
 
@@ -59,10 +59,14 @@
 #define MAX_CURRENT_RECT      73u    /* A per module */
 #define MAX_CURRENT_INV       78u    /* A per module (V2G) */
 #define MAX_POWER_W        20000u    /* W per module */
-#define AC_PHASE_V_MIN       196u    /* V phase (≈ 340 V line-to-line) */
-#define AC_PHASE_V_MAX       243u    /* V phase (≈ 420 V line-to-line) */
-#define AC_LINE_V_MIN        339u    /* V line (= phase_min × √3, rounded) */
-#define AC_LINE_V_MAX        421u    /* V line (= phase_max × √3, rounded) */
+/* Line bounds (350-414 V) are a tightened operating window inside the vendor's
+ * 340-420 V spec range (Product Spec S4.9/S4.10). Phase-raw bounds are rounded
+ * inward (min up, max down, in 0.1 V register units) so the line<->phase round
+ * trip never lands outside the 350-414 V line window at either end. */
+#define AC_LINE_V_MIN        350u    /* V line */
+#define AC_LINE_V_MAX        414u    /* V line */
+#define AC_PHASE_RAW_MIN    2021u    /* 202.1 V phase (350 V line / √3, rounded up), 0.1 V units */
+#define AC_PHASE_RAW_MAX    2390u    /* 239.0 V phase (414 V line / √3, rounded down), 0.1 V units */
 
 /* ── Event history ───────────────────────────────────────────────────────── */
 

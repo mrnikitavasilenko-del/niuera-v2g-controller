@@ -18,17 +18,24 @@ extern int32_t   Set_AC_Reactive;
 #define V2G_ENABLE_RETRY_DELAY  200u   /* ms minimum between enable re-sends */
 #define V2G_SYNC_TIMEOUT       3000u   /* ms to force re-send if mode mismatch */
 #define V2G_SP_REFRESH         1000u   /* ms heartbeat: re-send setpoints even if unchanged */
+#define V2G_ALARM_SETTLE_MS    1500u   /* suppress alarm-derived history codes for this
+                                         * long after a module first responds — its own
+                                         * alarm telemetry (esp. AC frequency lock) isn't
+                                         * settled yet right after power-up/reconnect and
+                                         * reports spurious transient bits during this
+                                         * window (observed: bogus AC-over-freq for ~1 s) */
 
 /* ── Module state ────────────────────────────────────────────────────────── */
 
 V2G_State_t V2G_State[V2G_MAX_ADDR];
-uint8_t     V2G_ActiveAddrs[V2G_MAX_MODULES] = {2};   /* physical CAN address(es) */
-uint8_t     V2G_ActiveCount = 1;
+uint8_t     V2G_ActiveAddrs[V2G_MAX_MODULES] = {0, 1};   /* physical CAN address(es) */
+uint8_t     V2G_ActiveCount = 2;
 
 int32_t  V2G_TotalCurrent = 0;
 uint16_t V2G_TotalVoltage = 0;
 
 static uint32_t can_lastpacket[V2G_MAX_ADDR];
+static uint32_t online_since_tick[V2G_MAX_ADDR]; /* HAL_GetTick() of first frame after offline */
 static uint32_t v2g_enable_last_sent[V2G_MAX_ADDR];
 static uint8_t  v2g_enable_last[V2G_MAX_ADDR];   /* 0xFF = undefined */
 static uint8_t  v2g_faulted[V2G_MAX_ADDR];       /* 1 = tripped under load, needs reset */
@@ -45,6 +52,18 @@ static uint32_t niuera_build_can_id(uint8_t src, uint8_t dst)
          | (ptp << 19)
          | ((uint32_t)(dst & 0xFFu) << 11)
          | ((uint32_t)(src & 0xFFu) <<  3);
+}
+
+/* Line voltage (V) -> phase voltage register raw value (0.1 V units), rounded to
+ * nearest and clamped to [AC_PHASE_RAW_MIN, AC_PHASE_RAW_MAX] so a boundary line
+ * setpoint can never truncate/round to a phase value outside the module's real
+ * accepted range. */
+static uint16_t niuera_ac_line_to_phase_raw(uint16_t v_line)
+{
+    uint32_t v_raw = ((uint32_t)v_line * 10000u + 866u) / 1732u;
+    if (v_raw < AC_PHASE_RAW_MIN) v_raw = AC_PHASE_RAW_MIN;
+    if (v_raw > AC_PHASE_RAW_MAX) v_raw = AC_PHASE_RAW_MAX;
+    return (uint16_t)v_raw;
 }
 
 /* Return the CAN bus that owns the given NIUERA register.
@@ -209,6 +228,7 @@ void V2G_Init(void)
         V2G_State[i].alarm_u32   = 1u << 21;  /* bit 21 = U1 off */
         v2g_enable_last[i]       = 0xFF;
         can_lastpacket[i]        = 0;
+        online_since_tick[i]     = 0;
         v2g_enable_last_sent[i]  = 0;
         v2g_faulted[i]           = 0;
         v2g_mode_last_sent[i]    = 0xFF;
@@ -401,7 +421,7 @@ void V2G_UpdateAll(const V2G_CommittedSp_t *sp, uint8_t enable, uint8_t op_mode)
             if (!V2G_State[addr].output_on &&
                 (HAL_GetTick() - mode_sent_tick[addr]) >= 150u) {
                 /* sp->ac_voltage is line V; module expects phase V in 0.1 V units */
-                uint16_t v_raw = (uint16_t)((uint32_t)sp->ac_voltage * 10000u / 1732u);
+                uint16_t v_raw = niuera_ac_line_to_phase_raw(sp->ac_voltage);
                 uint16_t f_raw = (uint16_t)((uint32_t)sp->ac_freq * 1000u);
                 /* P2P to the module address on CAN1 — the monitoring port handles
                  * all 0x061 registers; broadcast on CAN2 was never answered. */
@@ -427,7 +447,7 @@ void V2G_UpdateAll(const V2G_CommittedSp_t *sp, uint8_t enable, uint8_t op_mode)
          * bus every loop iteration during the 2-3 s module start-up delay. */
         if (op_mode == OP_MODE_OFFGRID && enable && !V2G_State[addr].output_on
                 && v2g_enable_last[addr] != enable) {
-            uint16_t v_raw = (uint16_t)((uint32_t)sp->ac_voltage * 10000u / 1732u);
+            uint16_t v_raw = niuera_ac_line_to_phase_raw(sp->ac_voltage);
             uint16_t f_raw = (uint16_t)((uint32_t)sp->ac_freq * 1000u);
             NIUERA_WriteReg(addr, REG_AC_VOLTAGE_FREQ,
                             ((uint32_t)v_raw << 16) | f_raw);
@@ -528,7 +548,10 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan)
     uint16_t reg     = ((uint16_t)rxdata[2] << 8) | rxdata[3];
     uint8_t *payload = &rxdata[4];
 
-    can_lastpacket[src] = HAL_GetTick();
+    uint32_t now = HAL_GetTick();
+    if (can_lastpacket[src] == 0u || (now - can_lastpacket[src]) > CAN_TIMEOUT)
+        online_since_tick[src] = now;   /* first frame since offline (or ever) */
+    can_lastpacket[src] = now;
     V2G_State_t *s      = &V2G_State[src];
 
     switch (reg) {
@@ -548,7 +571,8 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan)
         s->operating_mode = (uint8_t)((alarm >> 12) & 0x03u);
         s->output_on      = (alarm & (1u << 21)) ? 0u : 1u;
         uint8_t fault = V2G_DecodeAlarm(alarm);
-        if (fault >= 5u && fault <= 30u)
+        if (fault >= 5u && fault <= 30u
+                && (now - online_since_tick[src]) >= V2G_ALARM_SETTLE_MS)
             V2G_PushStatusCode(src, fault);
         break;
     }
@@ -713,15 +737,22 @@ void HAL_CAN_RxFifo1MsgPendingCallback(CAN_HandleTypeDef *hcan)
         }
 
         case REG_DC_CURRENT_SP: {
+            /* PC writes a PER-MODULE value (one frame per V2G_ActiveAddrs entry,
+             * each carrying set_current / active_count) — Set_Current mirrors the
+             * SYSTEM TOTAL (matching V2G_UpdateAll's own convention, which divides
+             * it by count again before sending to each module). Without this
+             * multiply, Set_Current gets stuck at the per-module magnitude and the
+             * next heartbeat re-send in V2G_UpdateAll halves it again on the wire. */
             int32_t i_ma = (int32_t)val;
             uint16_t mag = (uint16_t)((i_ma < 0 ? -i_ma : i_ma) / 1000);
-            Set_Current = mag;
+            Set_Current = (uint16_t)(mag * V2G_ActiveCount);
             break;
         }
 
         case REG_AC_ACTIVE_PWR: {
+            /* Same per-module → system-total convention as REG_DC_CURRENT_SP above. */
             uint16_t p_w = (uint16_t)(val & 0xFFFFu);
-            Set_AC_Power = p_w;
+            Set_AC_Power = (uint32_t)p_w * V2G_ActiveCount;
             break;
         }
 
